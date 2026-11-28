@@ -38,6 +38,31 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // newest position per user, written by the phone every few seconds
+    match /latest/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn()
+        && uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly([
+             'uid', 'deviceId', 'sessionId', 'timestamp', 'latitude', 'longitude',
+             'accuracy', 'speed', 'heading', 'active', 'updatedAt'])
+        && request.resource.data.timestamp is int
+        && request.resource.data.latitude  is number
+        && request.resource.data.latitude  >= -90  && request.resource.data.latitude  <= 90
+        && request.resource.data.longitude is number
+        && request.resource.data.longitude >= -180 && request.resource.data.longitude <= 180
+        && request.resource.data.accuracy  is number
+        && optNumber(request.resource.data.speed)
+        && optNumber(request.resource.data.heading)
+        && request.resource.data.active is bool
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // analysis output per user, written only by the Apps Script account
+    match /recommendations/{uid} { allow read: if signedIn(); allow write: if isPoller(); }
+
     match /bikes_latest/{docId}    { allow read: if signedIn(); allow write: if isPoller(); }
     match /bikes_snapshots/{docId} { allow read: if signedIn(); allow write: if isPoller(); }
     match /bike_stations/{docId}   { allow read: if signedIn(); allow write: if isPoller(); }

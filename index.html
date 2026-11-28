@@ -51,6 +51,10 @@
         let sessionId = null
         let seqNum = 0
         let uploadCount = 0
+        // latest/{uid} holds only the user's newest position, so the cloud analysis
+        // reads one document per user instead of re-reading gps_fixes
+        const LATEST_EVERY_MS = 5000
+        let lastLatestWrite = 0
 
         signInAnonymously(auth).catch((error) => {
             console.log("Authentication Failed: ", error)
@@ -105,12 +109,34 @@
                 console.log("Failed to upload to Firebase: ", error)
                 document.getElementById("uploads").textContent = `Upload failed: ${error.code}`;
             });
+            if (position.timestamp - lastLatestWrite >= LATEST_EVERY_MS) {
+                lastLatestWrite = position.timestamp;
+                writeLatest(positionData);
+            }
             readings.push(positionData);
             let status = document.getElementById("status");
             status.textContent = `Latitude: ${positionData.latitude}
             Longitude: ${positionData.longitude}
             Accuracy: ${positionData.accuracy}
             Readings: ${readings.length}`;
+        }
+
+        function writeLatest(positionData){
+            const latestData = {
+                uid:        currentUid,
+                deviceId:   deviceId,
+                sessionId:  sessionId,
+                timestamp:  positionData.timestamp,
+                latitude:   positionData.latitude,
+                longitude:  positionData.longitude,
+                accuracy:   positionData.accuracy,
+                speed:      positionData.speed,
+                heading:    positionData.heading,
+                active:     true,
+                updatedAt:  serverTimestamp()
+            };
+            setDoc(doc(db, "latest", currentUid), latestData)
+            .catch((error) => console.log("Failed to update latest position: ", error));
         }
 
         function onError(err){
@@ -131,6 +157,7 @@
             if(watchId === null){
                 seqNum = 0;
                 uploadCount = 0;
+                lastLatestWrite = 0;
                 sessionId = crypto.randomUUID();
                 watchId = navigator.geolocation.watchPosition(onSuccess, onError, options);
             }
@@ -140,6 +167,13 @@
             if(watchId !== null){
                 navigator.geolocation.clearWatch(watchId);
                 watchId = null;
+                // tell the analysis this user is no longer walking
+                if (currentUid && lastLatestWrite > 0) {
+                    updateDoc(doc(db, "latest", currentUid), {
+                        active: false,
+                        updatedAt: serverTimestamp()
+                    }).catch((error) => console.log("Failed to mark inactive: ", error));
+                }
             }
         }
 
