@@ -30,6 +30,7 @@ WINDOW = "30min"            # same window as TREND_WINDOW_S in Code.gs
 MIN_POINTS = 5              # same as TREND_MIN_POINTS in Code.gs
 HORIZONS_MIN = [5, 10, 15]  # how far ahead to predict (typical walk to a station)
 TOLERANCE = pd.Timedelta("2min")   # the observed count must be at most this old at the target time
+BIKE_THRESHOLD = 0.5        # a predicted count of 0.5 or more rounds to "at least one bike" (as in Code.gs)
 
 
 def fetch(key, days):
@@ -53,7 +54,7 @@ def fetch(key, days):
     return counts, capacity
 
 
-def rolling_slope(counts):
+def rolling_slope(counts, window=WINDOW):
     """Least-squares slope (bikes/min) of each station over the trailing window,
     from rolling sums: slope = (n*Sty - St*Sy) / (n*Stt - St^2)."""
     # minutes since the start of the data (keeps the numbers small, so no rounding trouble)
@@ -61,8 +62,8 @@ def rolling_slope(counts):
     t = pd.DataFrame(np.repeat(t[:, None], counts.shape[1], axis=1),
                      index=counts.index, columns=counts.columns)
     t = t.where(counts.notna())                 # only times where the station reported a count
-    roll = lambda df: df.rolling(WINDOW).sum()
-    n = counts.notna().astype(float).rolling(WINDOW).sum()
+    roll = lambda df: df.rolling(window).sum()
+    n = counts.notna().astype(float).rolling(window).sum()
     st, sy, sty, stt = roll(t), roll(counts), roll(t * counts), roll(t * t)
     den = n * stt - st ** 2
     slope = (n * sty - st * sy) / den.where(den > 1e-9)
@@ -70,8 +71,9 @@ def rolling_slope(counts):
     return slope.where(n >= MIN_POINTS, 0.0)    # too little history -> rate 0, as in stationRates_
 
 
-def evaluate(counts, capacity):
-    slope = rolling_slope(counts)
+def evaluate(counts, capacity, window=WINDOW, damping=1.0):
+    """damping scales the slope (1 = the live system); used by --variants to compare settings."""
+    slope = rolling_slope(counts, window) * damping
     cap = capacity.reindex(counts.columns).fillna(counts.max())   # unknown capacity -> observed max
     results = []
     for h in HORIZONS_MIN:
@@ -107,8 +109,12 @@ def summarise(res):
     res["err_base"] = (res["baseline"] - res["actual"]).abs()
     res["changed"] = res["actual"] != res["now"]
     # the decision the app makes: is there at least one bike?
-    res["right_trend"] = (res["trend"] >= 1) == (res["actual"] >= 1)
-    res["right_base"] = (res["baseline"] >= 1) == (res["actual"] >= 1)
+    has_bike = res["actual"] >= 1
+    res["right_trend"] = (res["trend"] >= BIKE_THRESHOLD) == has_bike
+    res["right_base"] = (res["baseline"] >= BIKE_THRESHOLD) == has_bike
+    # the station ran out of bikes or got its first bike back within the horizon:
+    # the baseline can never see this coming, the trend sometimes can
+    res["flip"] = (res["now"] >= 1) != has_bike
 
     rows = []
     for h, g in res.groupby("horizon"):
@@ -122,6 +128,8 @@ def summarise(res):
             "MAE_baseline_changed":   c["err_base"].mean(),
             "bike_or_not_trend":      g["right_trend"].mean(),
             "bike_or_not_baseline":   g["right_base"].mean(),
+            "flips":                  int(g["flip"].sum()),
+            "flips_caught_trend":     g.loc[g["flip"], "right_trend"].mean(),
         })
     table = pd.DataFrame(rows).set_index("horizon_min")
     print("=" * 72)
@@ -138,6 +146,8 @@ def summarise(res):
               f"baseline {r['MAE_baseline_changed']:.3f}   ({verdict(gain_c)})")
         print(f"   'at least one bike' right:        trend {r['bike_or_not_trend']:.2%}   "
               f"baseline {r['bike_or_not_baseline']:.2%}")
+        print(f"   station ran out / refilled:       {int(r['flips']):,} times, trend saw "
+              f"{r['flips_caught_trend']:.1%} coming (baseline 0% by definition)")
     print("=" * 72)
     return res, table
 
@@ -173,12 +183,30 @@ def plot(res, table, out):
     print(f"saved {path}")
 
 
+def compare_variants(counts, capacity):
+    """Same metrics, 10 minutes ahead, for other trend windows and a damped (halved) slope."""
+    print("\nVARIANTS, 10 min ahead (MAE when the count changed / 'at least one bike' right / flips caught)")
+    for window in ["30min", "60min", "90min"]:
+        for damping in [1.0, 0.5]:
+            res = evaluate(counts, capacity, window, damping)
+            res = res[res["horizon"] == 10]
+            changed = res["actual"] != res["now"]
+            has_bike = res["actual"] >= 1
+            right = (res["trend"] >= BIKE_THRESHOLD) == has_bike
+            flip = (res["now"] >= 1) != has_bike
+            mae = (res["trend"] - res["actual"]).abs()[changed].mean()
+            print(f"   window {window:>5}, slope x{damping:<3}:  {mae:.3f}   {right.mean():.2%}   {right[flip].mean():.1%}",
+                  flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Evaluate the bike availability forecast")
     parser.add_argument("--key", help="Firebase service-account JSON key")
     parser.add_argument("--days", type=float, default=3, help="how many days of history to use")
     parser.add_argument("--counts", help="reuse a counts.csv saved by an earlier run instead of Firestore")
     parser.add_argument("--out", default="eval", help="output folder")
+    parser.add_argument("--variants", action="store_true",
+                        help="also compare other windows and a damped slope (slower)")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -201,6 +229,8 @@ def main():
         raise SystemExit("not enough snapshots to evaluate (need at least an hour)")
     res, table = summarise(evaluate(counts, capacity))
     plot(res, table, args.out)
+    if args.variants:
+        compare_variants(counts, capacity)
 
 
 if __name__ == "__main__":

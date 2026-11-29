@@ -133,8 +133,8 @@ function analyse(){
       });
 
     const usable = o => mode === 'cycling'
-      ? o.returning && o.predictedDocks >= 1
-      : o.renting   && o.predictedBikes >= 1;
+      ? o.returning && o.predictedDocks >= 0.5
+      : o.renting   && o.predictedBikes >= 0.5;
     
     const nearest = options[0];
     const recommended = options.find(usable);
