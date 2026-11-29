@@ -14,6 +14,7 @@
 
     <div id="status"></div>
     <div id="uploads"></div>
+    <div id="advice" style="margin-top:1em; padding:0.8em; font-size:1.2em; font-weight:bold;"></div>
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
 
@@ -29,7 +30,8 @@
             doc,
             setDoc,
             updateDoc,
-            serverTimestamp
+            serverTimestamp,
+            onSnapshot
         } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
 
         const firebaseConfig = {
@@ -66,6 +68,7 @@
             if(user){
                 currentUid = user.uid;
                 authReady = true;
+                listenForAdvice(currentUid);
                 console.log("Authenticated: ", currentUid)
             }
         });
@@ -139,6 +142,28 @@
             .catch((error) => console.log("Failed to update latest position: ", error));
         }
 
+        let unsubscribeAdvice = null;
+        let lastSpoken = null;
+
+        function listenForAdvice(uid) {
+            if (unsubscribeAdvice) unsubscribeAdvice();     // never two listeners at once
+            unsubscribeAdvice = onSnapshot(doc(db, "recommendations", uid), (snap) => {
+                if (!snap.exists() || watchId === null) return;   // only while tracking
+                const rec = snap.data();
+                const ageS = (Date.now() - rec.computedAt.toMillis()) / 1000;
+                if (ageS > 120) return;                           // ignore an old result from a past walk
+
+                const advice = document.getElementById("advice");
+                advice.textContent = rec.message;
+                advice.style.background = rec.alert ? "#fdd" : "#dfd";
+
+                if (rec.alert && rec.message !== lastSpoken) {   // speak each new alert once
+                    lastSpoken = rec.message;
+                    speechSynthesis.speak(new SpeechSynthesisUtterance(rec.message));
+                }
+            }, (error) => console.log("Advice listener failed: ", error));
+        }
+
         function onError(err){
             const error = {
                 code:    err.code,
@@ -160,6 +185,9 @@
                 lastLatestWrite = 0;
                 sessionId = crypto.randomUUID();
                 watchId = navigator.geolocation.watchPosition(onSuccess, onError, options);
+                lastSpoken = null;
+                document.getElementById("advice").textContent = "Waiting for the first recommendation…";
+                speechSynthesis.speak(new SpeechSynthesisUtterance(""));   // lets iOS speak later
             }
         }
 
