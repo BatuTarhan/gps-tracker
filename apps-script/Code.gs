@@ -1,7 +1,13 @@
 const GBFS_BASE = 'https://api.cyclocity.fr/contracts/dublin/gbfs/';
 const POLL_MINUTES = 1;
 const STATIONS_REFRESH_MS = 24 * 3600 * 1000;
-
+const EARTH_RADIUS_M = 6371000;
+const NEARBY_MAX_M   = 1000;   // only stations within 1 km
+const NEARBY_COUNT   = 5;      // keep the closest 5
+const STALE_MS = 2 * 60 * 1000; // 2 min inactivity
+const TREND_WINDOW_S   = 30 * 60;   // fit the trend on the last 30 minutes of counts
+const TREND_MIN_POINTS = 5;         // fewer points than this -> no trend yet (rate 0)
+const HISTORY_KEY      = 'BIKE_HISTORY';
 
 function setup() {
   teardown();
@@ -15,6 +21,50 @@ function teardown() {
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'pollBikes')
     .forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+function setupAnalysis() {
+  teardownAnalysis();
+  ScriptApp.newTrigger('analyse').timeBased().everyMinutes(1).create();
+  Logger.log('Trigger installed: analyse every minute');
+}
+
+function teardownAnalysis() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'analyse')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+}
+
+// Adds this snapshot's bike counts to a rolling history in CacheService
+// and returns it (oldest first), trimmed to the last TREND_WINDOW_S seconds.
+function updateHistory_(snapshot) {
+  const cache = CacheService.getScriptCache();
+  const raw = cache.get(HISTORY_KEY);
+  let history = raw ? JSON.parse(raw) : [];
+
+  const t = Math.round(snapshot.gbfsLastUpdated.getTime() / 1000);
+  const counts = {};
+  Object.keys(snapshot.stations).forEach(id => { counts[id] = snapshot.stations[id].bikes; });
+  history.push({ t: t, bikes: counts });
+
+  history = history.filter(h => t - h.t <= TREND_WINDOW_S);
+  cache.put(HISTORY_KEY, JSON.stringify(history), 21600);   // 6 h, the cache maximum
+  return history;
+}
+
+// Trend (bikes per minute) for every station, fitted with slope_
+function stationRates_(history) {
+  const rates = {};
+  if (history.length === 0) return rates;
+  const latest = history[history.length - 1];
+  Object.keys(latest.bikes).forEach(id => {
+    const points = history
+      .filter(h => h.bikes[id] !== null && h.bikes[id] !== undefined)
+      .map(h => ({ t: (h.t - latest.t) / 60, y: h.bikes[id] }));   // minutes, 0 = now
+    const rate = points.length >= TREND_MIN_POINTS ? slope_(points) : 0;
+    rates[id] = Math.round(rate * 1000) / 1000;
+  });
+  return rates;
 }
 
 function pollBikes() {
@@ -33,10 +83,11 @@ function pollBikes() {
 
     refreshStations_(false);
     const snapshot = buildSnapshot_(status, fetchedAt);
+    const rates = stationRates_(updateHistory_(snapshot));
     const id = String(lastUpdated);
     commit_([
       writeOf_('bikes_snapshots/' + id, snapshot),
-      writeOf_('bikes_latest/current', Object.assign({ snapshotId: id }, snapshot)),
+      writeOf_('bikes_latest/current', Object.assign({ snapshotId: id, rates: rates }, snapshot)),
     ]);
     props.setProperty('LAST_GBFS_UPDATE', String(lastUpdated));
     Logger.log('Wrote snapshot %s: %s stations, %s bikes, %s docks free (feed age %ss)',
@@ -47,6 +98,142 @@ function pollBikes() {
   }
 }
 
+function analyse(){
+  const users = activeUsers_();
+  if (users.length === 0) return;
+  const clamp = (value, min, max) => (value < min ? min : value > max ? max : value);
+  const bikes = getDoc_('bikes_latest/current');
+  const info  = getDoc_('bike_stations/info');
+  const writes = [];
+
+  users.forEach(user => {
+    const speed = user.speed > 0.5 ? user.speed : 1.4;
+    const mode = speed > 3 ? 'cycling' : 'walking';
+
+    const options = nearestStations_(user, info, bikes)
+      .filter(s => s.bikes !== null)
+      .map(s => {
+        const etaMin = s.distanceM * 1.3 / speed / 60;
+        const rate = bikes.rates[s.id] ?? 0;
+        const predictedBikes = clamp(s.bikes + rate * etaMin, 0, s.capacity);
+        const predictedDocks = clamp(s.docks - rate * etaMin, 0, s.capacity);
+        return {
+          id:             s.id,
+          name:           s.name,
+          distanceM:      s.distanceM,
+          etaMin:         Math.round(etaMin * 10) / 10,
+          bikes:          s.bikes,
+          docks:          s.docks,
+          rate:           rate,
+          predictedBikes: predictedBikes,
+          predictedDocks: predictedDocks,
+          renting:        s.renting,
+          returning:      s.returning,
+        };
+      });
+
+    const usable = o => mode === 'cycling'
+      ? o.returning && o.predictedDocks >= 1
+      : o.renting   && o.predictedBikes >= 1;
+    
+    const nearest = options[0];
+    const recommended = options.find(usable);
+
+    let alert = false;
+    let message;
+    if (!recommended) {
+      alert = true;
+      message = 'No station within 1 km is predicted to have ' +
+                (mode === 'cycling' ? 'a free dock' : 'a bike') + ' when you arrive';
+    } else if (recommended.id !== nearest.id) {
+      alert = true;
+      message = nearest.name + ' will likely be ' + (mode === 'cycling' ? 'full' : 'empty') +
+                ', go to ' + recommended.name + ' (' + recommended.etaMin + ' min)';
+    } else {
+      message = 'Go to ' + recommended.name + ' (' + recommended.etaMin + ' min)';
+    }
+
+    writes.push(writeOf_('recommendations/' + user._id, {
+      uid:          user._id,
+      computedAt:   new Date(),
+      fixTimestamp: user.timestamp,
+      latitude:     user.latitude,
+      longitude:    user.longitude,
+      mode:         mode,
+      nearest:      nearest ?? null,
+      recommended:  recommended ?? null,
+      options:      options,
+      alert:        alert,
+      message:      message,
+    }));
+  });
+
+  if (writes.length > 0)
+    commit_(writes);
+  Logger.log('Wrote %s recommendation(s)', writes.length);
+}
+
+function slope_(points){
+  let tSum = 0;
+  let ySum = 0;
+  for (const p of points) {
+    tSum += p.t;
+    ySum += p.y;
+  }
+  const tAvg = tSum / points.length;
+  const yAvg = ySum / points.length;
+  let top = 0;
+  let bottom = 0;
+  for (const p of points) {
+    top    += (p.t - tAvg) * (p.y - yAvg);
+    bottom += (p.t - tAvg) ** 2;
+  }
+  return bottom === 0 ? 0 : top / bottom;
+}
+
+function haversine_(lat1, lon1, lat2, lon2){
+    const toRad = deg => deg * (Math.PI / 180);
+    const rLat1 = toRad(lat1);
+    const rLon1 = toRad(lon1);
+    const rLat2 = toRad(lat2);
+    const rLon2 = toRad(lon2);
+
+    const a =
+      Math.sin((rLat2 - rLat1) / 2) ** 2 +
+      Math.cos(rLat1) * Math.cos(rLat2) * Math.sin((rLon2 - rLon1) / 2) ** 2;
+
+    return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(a));
+}
+
+// The closest stations to a user, nearest first, with their live counts.
+// Can return an empty array if no station is within NEARBY_MAX_M.
+function nearestStations_(user, info, bikes) {
+  return Object.keys(info.stations)
+    .map(id => {
+      const s    = info.stations[id];
+      const live = bikes.stations[id] || {};   // a station can be missing from the status feed
+      return {
+        id:        id,
+        name:      s.name,
+        lat:       s.lat,
+        lon:       s.lon,
+        capacity:  s.capacity,
+        distanceM: Math.round(haversine_(user.latitude, user.longitude, s.lat, s.lon)),
+        bikes:     live.bikes ?? null,
+        docks:     live.docks ?? null,
+        renting:   live.renting !== false,
+        returning: live.returning !== false,
+      };
+    })
+    .filter(s => s.distanceM <= NEARBY_MAX_M)
+    .sort((a, b) => a.distanceM - b.distanceM)
+    .slice(0, NEARBY_COUNT);
+}
+
+function activeUsers_() {
+  return runQuery_('latest', 'active', 'EQUAL', true)
+    .filter(u => Date.now() - u.updatedAt.getTime() < STALE_MS);
+}
 
 function buildSnapshot_(status, fetchedAt) {
   const stations = {};
@@ -201,4 +388,83 @@ function toValue_(v) {
   if (Object.prototype.toString.call(v) === '[object Date]') return { timestampValue: v.toISOString() };
   if (Array.isArray(v)) return { arrayValue: { values: v.map(toValue_) } };
   return { mapValue: { fields: toFields_(v) } };
+}
+
+function docsUrl_() {
+  return 'https://firestore.googleapis.com/v1/projects/' + config_().projectId +
+         '/databases/(default)/documents';
+}
+
+// Sends an authenticated request, retries once with a fresh token on 401/403
+// and returns the parsed JSON. A GET for a document that doesn't exist returns null.
+function request_(url, method, body) {
+  const send = token => {
+    const opts = {
+      method: method,
+      headers: { Authorization: 'Bearer ' + token },
+      muteHttpExceptions: true,
+    };
+    if (body !== undefined) {
+      opts.contentType = 'application/json';
+      opts.payload = JSON.stringify(body);
+    }
+    return UrlFetchApp.fetch(url, opts);
+  };
+  let res = send(idToken_(false));
+  if (res.getResponseCode() === 401 || res.getResponseCode() === 403) res = send(idToken_(true));
+  if (res.getResponseCode() === 404 && method === 'get') return null;
+  if (res.getResponseCode() !== 200) {
+    throw new Error('Firestore ' + method.toUpperCase() + ' failed: HTTP ' + res.getResponseCode() + ' ' +
+                    res.getContentText().slice(0, 500));
+  }
+  return JSON.parse(res.getContentText());
+}
+
+// One document by path, e.g. getDoc_('bikes_latest/current'). Returns null if it doesn't exist.
+function getDoc_(path) {
+  const doc = request_(docsUrl_() + '/' + path, 'get');
+  return doc ? fromDoc_(doc) : null;
+}
+
+// Documents of a collection, optionally filtered on one field,
+// e.g. runQuery_('latest', 'active', 'EQUAL', true). Returns plain objects.
+function runQuery_(collectionId, fieldPath, op, value) {
+  const structuredQuery = { from: [{ collectionId: collectionId }] };
+  if (fieldPath) {
+    structuredQuery.where = {
+      fieldFilter: { field: { fieldPath: fieldPath }, op: op, value: toValue_(value) },
+    };
+  }
+  const rows = request_(docsUrl_() + ':runQuery', 'post', { structuredQuery: structuredQuery });
+  return rows.filter(r => r.document).map(r => fromDoc_(r.document));
+}
+
+// Firestore document -> plain object, with the document ID (e.g. the uid) in _id
+function fromDoc_(doc) {
+  const obj = fromFields_(doc.fields);
+  obj._id = doc.name.split('/').pop();
+  return obj;
+}
+
+// Reverse of toFields_
+function fromFields_(fields) {
+  const obj = {};
+  Object.keys(fields || {}).forEach(k => { obj[k] = fromValue_(fields[k]); });
+  return obj;
+}
+
+// Reverse of toValue_
+function fromValue_(v) {
+  if ('nullValue' in v)      return null;
+  if ('booleanValue' in v)   return v.booleanValue;
+  if ('integerValue' in v)   return Number(v.integerValue);
+  if ('doubleValue' in v)    return Number(v.doubleValue);
+  if ('stringValue' in v)    return v.stringValue;
+  if ('timestampValue' in v) return new Date(v.timestampValue);
+  if ('arrayValue' in v)     return (v.arrayValue.values || []).map(x => fromValue_(x));
+  if ('mapValue' in v)       return fromFields_(v.mapValue.fields);
+  if ('geoPointValue' in v)  return v.geoPointValue;
+  if ('referenceValue' in v) return v.referenceValue;
+  if ('bytesValue' in v)     return v.bytesValue;
+  return undefined;
 }
