@@ -134,6 +134,7 @@
             snapshot.forEach(d => {
                 const r = d.data();
                 if (!isFresh(r.computedAt)) return;
+                if (!userMarkers[d.id]) return;   // no live dot -> don't draw a line for them
                 const group = L.layerGroup();
                 const from = [r.latitude, r.longitude];
                 const unit = r.mode === "cycling" ? "free docks" : "bikes";
