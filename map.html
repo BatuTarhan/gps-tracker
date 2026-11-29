@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>dublinbikes live map</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        html, body { margin: 0; height: 100%; font-family: sans-serif; }
+        #map { height: 100%; }
+        #panel {
+            position: absolute; top: 10px; right: 10px; z-index: 1000; max-width: 300px;
+            background: white; padding: 8px 12px; border-radius: 6px;
+            box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); font-size: 14px;
+        }
+        .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin: 0 4px 0 8px; }
+        .rec { margin-top: 6px; padding: 4px 6px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <div id="panel">
+        <b>dublinbikes live</b><br>
+        <span class="dot" style="background:#d33; margin-left:0"></span>0 bikes
+        <span class="dot" style="background:#f90"></span>1–2
+        <span class="dot" style="background:#2a2"></span>3+
+        <div id="status">Connecting…</div>
+        <div id="users"></div>
+    </div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
+        import { getFirestore, doc, getDoc, collection, query, where, onSnapshot } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+
+        const firebaseConfig = {
+            apiKey: "AIzaSyDyNKcoAFL_9C5aEvVm7PnLN2KW4hnrrNk",
+            authDomain: "gps-tracker-95578.firebaseapp.com",
+            projectId: "gps-tracker-95578",
+            appId: "1:55561269410:web:604bc806c39f1a9bbea7fb",
+        };
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        const STALE_MS = 2 * 60 * 1000;   // same 2-minute rule as the analysis
+
+        const map = L.map("map").setView([53.3438, -6.2675], 14);   // Dublin city centre
+        L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+            maxZoom: 19,
+            attribution: "&copy; OpenStreetMap contributors"
+        }).addTo(map);
+
+        let stationInfo = {};          // station id -> { name, lat, lon, capacity }
+        const stationMarkers = {};     // station id -> circle marker
+        const userMarkers = {};        // uid -> circle marker
+        const recLayers = {};          // uid -> layer group with the recommendation lines
+        let lastUsers = null;
+        let lastRecs = null;
+        let centredOnUser = false;
+
+        function esc(text) {
+            return String(text).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+        }
+
+        function colour(bikes) {
+            if (bikes === null || bikes === undefined) return "#999";
+            if (bikes === 0) return "#d33";
+            if (bikes <= 2) return "#f90";
+            return "#2a2";
+        }
+
+        function isFresh(ts) {
+            return ts && Date.now() - ts.toMillis() < STALE_MS;
+        }
+
+        // Stations, coloured by bikes available now, with the trend in the popup
+        function drawStations(bikesDoc) {
+            const rates = bikesDoc.rates || {};
+            Object.keys(stationInfo).forEach(id => {
+                const s = stationInfo[id];
+                const live = bikesDoc.stations[id] || {};
+                const rate = rates[id] ?? 0;
+                const popup = `<b>${esc(s.name)}</b><br>` +
+                    `Bikes: ${live.bikes ?? "?"} &middot; Free docks: ${live.docks ?? "?"}<br>` +
+                    `Trend: ${rate > 0 ? "+" : ""}${rate} bikes/min`;
+                if (!stationMarkers[id]) {
+                    stationMarkers[id] = L.circleMarker([s.lat, s.lon], {
+                        radius: 7, weight: 1, color: "#333", fillOpacity: 0.9
+                    }).addTo(map);
+                }
+                stationMarkers[id].setStyle({ fillColor: colour(live.bikes) }).bindPopup(popup);
+            });
+            const updated = bikesDoc.gbfsLastUpdated.toDate().toLocaleTimeString();
+            document.getElementById("status").textContent = `Bike data from ${updated}`;
+        }
+
+        // Active users (blue dots), moved every time a phone updates latest/{uid}
+        function drawUsers(snapshot) {
+            const seen = new Set();
+            snapshot.forEach(d => {
+                const u = d.data();
+                if (!isFresh(u.updatedAt)) return;
+                seen.add(d.id);
+                const pos = [u.latitude, u.longitude];
+                if (!userMarkers[d.id]) {
+                    userMarkers[d.id] = L.circleMarker(pos, {
+                        radius: 9, weight: 3, color: "#06c", fillColor: "#39f", fillOpacity: 1
+                    }).addTo(map);
+                }
+                userMarkers[d.id].setLatLng(pos).bindPopup(`User ${esc(d.id.slice(0, 6))}`);
+                if (!centredOnUser) {
+                    map.setView(pos, 15);
+                    centredOnUser = true;
+                }
+            });
+            Object.keys(userMarkers).forEach(uid => {
+                if (!seen.has(uid)) {
+                    map.removeLayer(userMarkers[uid]);
+                    delete userMarkers[uid];
+                }
+            });
+        }
+
+        // Line from each user to their recommended station (green), and to the
+        // nearest station when the analysis advises against it (dashed red)
+        function drawRecommendations(snapshot) {
+            Object.keys(recLayers).forEach(uid => {
+                map.removeLayer(recLayers[uid]);
+                delete recLayers[uid];
+            });
+            const cards = [];
+            snapshot.forEach(d => {
+                const r = d.data();
+                if (!isFresh(r.computedAt)) return;
+                const group = L.layerGroup();
+                const from = [r.latitude, r.longitude];
+                const unit = r.mode === "cycling" ? "free docks" : "bikes";
+
+                const rec = r.recommended && stationInfo[r.recommended.id];
+                if (rec) {
+                    const predicted = r.mode === "cycling" ? r.recommended.predictedDocks : r.recommended.predictedBikes;
+                    L.polyline([from, [rec.lat, rec.lon]], { color: "#2a2", weight: 4 })
+                        .bindTooltip(`${esc(r.recommended.name)}: ${predicted.toFixed(1)} ${unit} predicted in ${r.recommended.etaMin} min`)
+                        .addTo(group);
+                }
+                const nearest = r.nearest && stationInfo[r.nearest.id];
+                if (r.alert && nearest && (!r.recommended || r.recommended.id !== r.nearest.id)) {
+                    const predicted = r.mode === "cycling" ? r.nearest.predictedDocks : r.nearest.predictedBikes;
+                    L.polyline([from, [nearest.lat, nearest.lon]], { color: "#d33", weight: 3, dashArray: "6 6" })
+                        .bindTooltip(`${esc(r.nearest.name)}: only ${predicted.toFixed(1)} ${unit} predicted in ${r.nearest.etaMin} min`)
+                        .addTo(group);
+                }
+                group.addTo(map);
+                recLayers[d.id] = group;
+                cards.push(`<div class="rec" style="background:${r.alert ? "#fdd" : "#dfd"}">` +
+                    `<b>${esc(d.id.slice(0, 6))}</b> (${esc(r.mode)}): ${esc(r.message)}</div>`);
+            });
+            document.getElementById("users").innerHTML = cards.join("") || "<i>No active users</i>";
+        }
+
+        let started = false;
+        onAuthStateChanged(auth, async (user) => {
+            if (!user || started) return;
+            started = true;
+            stationInfo = (await getDoc(doc(db, "bike_stations", "info"))).data().stations;
+
+            onSnapshot(doc(db, "bikes_latest", "current"), s => drawStations(s.data()));
+            onSnapshot(query(collection(db, "latest"), where("active", "==", true)), s => {
+                lastUsers = s;
+                drawUsers(s);
+            });
+            onSnapshot(collection(db, "recommendations"), s => {
+                lastRecs = s;
+                drawRecommendations(s);
+            });
+        });
+
+        signInAnonymously(auth).catch(error => {
+            document.getElementById("status").textContent = `Sign-in failed: ${error.code}`;
+        });
+
+        // Redraw every 30 s so users who stopped sending disappear even if nothing else changes
+        setInterval(() => {
+            if (lastUsers) drawUsers(lastUsers);
+            if (lastRecs) drawRecommendations(lastRecs);
+        }, 30000);
+    </script>
+</body>
+</html>
