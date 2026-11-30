@@ -1,9 +1,13 @@
 ## Files
-- `index.html`: GPS collector, runs in the phone's browser (hosted on GitHub Pages)
-- `apps-script/Code.gs`: dublinbikes poller, runs on Google Apps Script every minute
+- `index.html`: GPS collector, runs in the phone's browser (hosted on GitHub Pages). Keeps `latest/{uid}` up to date
+  and shows and speaks the recommendation for that phone
+- `map.html`: live map of all active users, stations and recommendations (Leaflet + OpenStreetMap)
+- `apps-script/Code.gs`: dublinbikes poller and station trends (`pollBikes`) plus the per-user analysis (`analyse`),
+  both run on Google Apps Script every minute
 - `firestore.rules`: Firestore security rules
 - `export.py`: downloads the cloud data to CSV and measures upload delays
 - `analyse.py`: Assignment 2 data-quality analysis
+- `evaluate.py`: Assignment 4 extra task, measures how accurate the availability forecast is
 
 ## Requirements
 Python 3.9+ (tested on 3.14)
@@ -13,16 +17,32 @@ python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
+In the Firebase console, enable Anonymous sign-in (Authentication > Sign-in method) and paste
+`firestore.rules` into Firestore > Rules, then publish.
+
 ## Run
 
 ### Collector (own data)
 Open https://batutarhan.github.io/gps-tracker/ on the phone, allow location and press start.
-Each reading is uploaded to the `gps_fixes` collection in Firestore as soon as it is taken.
+Each reading is uploaded to the `gps_fixes` collection in Firestore as soon as it is taken, and the phone's
+newest position is kept in `latest/{uid}` (at most every 5 seconds). Keep the page open while walking,
+iOS pauses it when the screen locks. Turn off silent mode to hear the spoken alerts.
 
-### Poller (open data)
+Several phones can track at once, each one signs in anonymously and counts as a separate user.
+
+### Poller and analysis (cloud)
 Paste `apps-script/Code.gs` into a Google Apps Script project, add the script properties
 `FIREBASE_API_KEY`, `FIREBASE_PROJECT_ID`, `POLLER_EMAIL` and `POLLER_PASSWORD`, then run `setup` once.
-It writes to `bikes_snapshots`, `bikes_latest` and `bike_stations` every minute.
+It writes to `bikes_snapshots`, `bikes_latest` and `bike_stations` every minute, and the trend for each station
+(bikes per minute over the last 30 minutes) into `bikes_latest/current`.
+
+Then run `setupAnalysis` once. This adds a second trigger that runs `analyse` every minute: for every phone that
+sent a position in the last 2 minutes it picks a station and writes the result to `recommendations/{uid}`.
+`teardown` and `teardownAnalysis` remove the triggers again.
+
+### Live map
+Open https://batutarhan.github.io/gps-tracker/map.html on a laptop. It updates by itself as phones move and
+new recommendations come in. Don't open it on the same iPhone as the tracker, iOS pauses the tracker tab.
 
 ### Export and analyse
 Download a service-account key from Firebase (Project settings > Service accounts > Generate new private key),
@@ -33,3 +53,13 @@ python export.py --key serviceAccount.json --out export --hours 24
 python analyse.py export/gps_fixes.csv --out figs
 
 `--hours` sets how far back to export. `analyse.py` also still works on a CSV downloaded from the page (`gps.csv`).
+
+### Forecast evaluation (extra task)
+python evaluate.py --key serviceAccount.json --days 8 --out eval
+
+python evaluate.py --counts eval/counts.csv --out eval --variants
+
+The first run downloads the history from `bikes_snapshots` (one Firestore read per snapshot, about 1,440 a day)
+and saves it as `eval/counts.csv`. `--counts` reuses that file so nothing is read again. `--variants` also compares
+30, 60 and 90 minute windows and a halved slope. The summary is printed and the figure is saved as
+`eval/forecast_accuracy.png`.

@@ -153,7 +153,7 @@ def summarise(res):
 
 
 def plot(res, table, out):
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4))
 
     ax = axes[0]
     x = np.arange(len(table))
@@ -176,6 +176,17 @@ def plot(res, table, out):
     ax.set_ylabel("Mean absolute error (bikes)")
     ax.set_title("10 min ahead, by time of day")
     ax.legend()
+
+    ax = axes[2]
+    caught = table["flips_caught_trend"] * 100
+    bars = ax.bar(x, caught, 0.5, color="#2a7")
+    for b, v, n in zip(bars, caught, table["flips"]):
+        ax.text(b.get_x() + b.get_width() / 2, v + 0.3, f"{v:.1f}%\nof {n:,}", ha="center", va="bottom", fontsize=9)
+    ax.set_xticks(x, [f"{h} min" for h in table.index])
+    ax.set_ylim(0, caught.max() * 1.4)
+    ax.set_xlabel("Prediction horizon")
+    ax.set_ylabel("Seen coming by the trend (%)")
+    ax.set_title("Station ran out / refilled (baseline: 0%)")
 
     path = os.path.join(out, "forecast_accuracy.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
